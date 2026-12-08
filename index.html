@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1f5f8b">
+<meta name="robots" content="noindex, nofollow">
+<title>現場写真 撮影</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="top-row">
+    <h1>現場写真 撮影</h1>
+    <button id="menuBtn" class="icon-btn" aria-label="メニュー">☰</button>
+  </div>
+  <select id="bookSel" aria-label="対象のExcel"></select>
+  <div class="progress"><div id="progBar"></div></div>
+  <div class="stat-row">
+    <span id="stat"></span>
+    <label class="chk"><input type="checkbox" id="onlyTodo"> 未対応だけ表示</label>
+  </div>
+  <div id="roomChips" class="chips"></div>
+  <div id="unsaved" class="warn hidden">まだ書き出していない指示があります。事務所に戻ったら「書き出し」を押してください。</div>
+</header>
+
+<main id="list"></main>
+
+<section id="empty" class="empty hidden">
+  <p>撮影リストがまだありません。</p>
+  <p>パソコンで作った<br><b>撮影リスト_○○.json</b><br>を読み込んでください。</p>
+  <button class="primary" id="importBtn2">撮影リストを読み込む</button>
+</section>
+
+<footer class="bottom">
+  <button id="exportBtn" class="primary">書き出し（パソコンへ渡す）</button>
+</footer>
+
+<!-- 写真枠をタップしたときの操作パネル -->
+<div id="sheet" class="sheet hidden" role="dialog" aria-modal="true">
+  <div class="sheet-body">
+    <div class="sheet-title" id="sheetTitle"></div>
+    <div class="cmp">
+      <figure><figcaption>前回</figcaption><div id="prevBox" class="cmp-img"></div></figure>
+      <figure><figcaption>今回</figcaption><div id="newBox" class="cmp-img"></div></figure>
+    </div>
+    <div class="sheet-actions">
+      <button id="actCamera" class="primary big">📷 カメラで撮影</button>
+      <button id="actGallery" class="big">🖼 撮った写真から選ぶ</button>
+      <button id="actDelete" class="danger big">🗑 この写真を削除する</button>
+      <button id="actUndo" class="big">↩ 指示を取り消す（前回のまま）</button>
+      <button id="actClose" class="ghost big">閉じる</button>
+    </div>
+  </div>
+</div>
+
+<!-- メニュー -->
+<div id="menu" class="sheet hidden" role="dialog" aria-modal="true">
+  <div class="sheet-body">
+    <div class="sheet-title">メニュー</div>
+    <div class="sheet-actions">
+      <button id="importBtn" class="big">📥 撮影リストを読み込む</button>
+      <button id="shareBtn" class="big">📤 書き出して共有（Googleドライブ等）</button>
+      <button id="clearBtn" class="danger big">🧹 このExcelの撮影データを消去</button>
+      <button id="removeBookBtn" class="danger big">✖ このExcelをリストから外す</button>
+      <p class="small" id="storageInfo"></p>
+      <button id="menuClose" class="ghost big">閉じる</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<div id="busy" class="busy hidden"><div class="spinner"></div><div id="busyMsg">処理中…</div></div>
+
+<input type="file" id="fileList" accept=".json,application/json" hidden>
+<input type="file" id="fileCamera" accept="image/*" capture="environment" hidden>
+<input type="file" id="fileGallery" accept="image/*" hidden>
+
+<script src="zip.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
