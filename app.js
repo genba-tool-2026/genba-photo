@@ -13,15 +13,22 @@ let dbp = null;
 function db() {
   if (!dbp) {
     dbp = new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, 1);
-      req.onupgradeneeded = () => {
+      const req = indexedDB.open(DB_NAME, 2);
+      req.onupgradeneeded = e => {
         const d = req.result;
-        d.createObjectStore('lists', { keyPath: 'book' });
-        const a = d.createObjectStore('actions', { keyPath: 'key' });
-        a.createIndex('book', 'book');
-        const m = d.createObjectStore('memos', { keyPath: 'key' });
-        m.createIndex('book', 'book');
-        d.createObjectStore('meta', { keyPath: 'key' });
+        if (e.oldVersion < 1) {
+          d.createObjectStore('lists', { keyPath: 'book' });
+          const a = d.createObjectStore('actions', { keyPath: 'key' });
+          a.createIndex('book', 'book');
+          const m = d.createObjectStore('memos', { keyPath: 'key' });
+          m.createIndex('book', 'book');
+          d.createObjectStore('meta', { keyPath: 'key' });
+        }
+        if (e.oldVersion < 2) {
+          // 機械名称・採取箇所の変更
+          const ed = d.createObjectStore('edits', { keyPath: 'key' });
+          ed.createIndex('book', 'book');
+        }
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
@@ -61,6 +68,8 @@ const state = {
   actions: new Map(), // `${itemId}|${frame}` -> {action, blob, takenAt}
   urls: new Map(),    // 同キー -> objectURL
   memos: new Map(),   // itemId -> text
+  edits: new Map(),   // itemId -> {name, spot}  (変更後の機械名称・採取箇所)
+  editing: null,      // 名称変更ダイアログの対象 item
   room: '',           // 部屋フィルタ ('' = すべて)
   sheet: null,        // 操作パネルの対象 {item, frame}
 };
@@ -95,7 +104,7 @@ async function loadAll() {
 
 async function loadBook() {
   for (const u of state.urls.values()) URL.revokeObjectURL(u);
-  state.actions.clear(); state.urls.clear(); state.memos.clear();
+  state.actions.clear(); state.urls.clear(); state.memos.clear(); state.edits.clear();
   if (state.book) {
     localStorage.setItem('currentBook', state.book);
     for (const a of await idb.byBook('actions', state.book)) {
@@ -103,6 +112,7 @@ async function loadBook() {
       if (a.blob) state.urls.set(akey(a.itemId, a.frame), URL.createObjectURL(a.blob));
     }
     for (const m of await idb.byBook('memos', state.book)) state.memos.set(m.itemId, m.text);
+    for (const ed of await idb.byBook('edits', state.book)) state.edits.set(ed.itemId, { name: ed.name, spot: ed.spot, deleted: !!ed.deleted });
   }
   state.room = '';
   render();
@@ -113,7 +123,12 @@ function shortBook(name) {
   return name.replace(/\.(xls|xlsm|xlsx)$/i, '').replace(/^[■●◆◎○]?新?REC10_?/, '').replace(/作業場検査チェック表_?/, ' ');
 }
 
-function itemDone(it) { return [0, 1].some(f => state.actions.has(akey(it.id, f))); }
+function itemDone(it) { return [0, 1].some(f => state.actions.has(akey(it.id, f))) || state.edits.has(it.id); }
+// 変更後の名称・採取箇所 (変更がなければ元のまま)
+function curName(it) { return state.edits.get(it.id)?.name ?? it.name; }
+function curSpot(it) { return state.edits.get(it.id)?.spot ?? it.spot; }
+// 項目ごと削除する指示があるか
+function isDeleted(it) { return !!state.edits.get(it.id)?.deleted; }
 
 async function render() {
   const sel = $('bookSel');
@@ -132,7 +147,7 @@ async function render() {
 
   // 進捗
   const done = items.filter(itemDone).length;
-  const nAct = state.actions.size;
+  const nAct = state.actions.size + state.edits.size;
   $('stat').textContent = items.length ? `対応済 ${done} / ${items.length} 項目（指示 ${nAct} 件）` : '';
   $('progBar').style.width = items.length ? `${(done / items.length) * 100}%` : '0';
 
@@ -182,9 +197,24 @@ function frameHtml(it, f) {
 
 function itemHtml(it) {
   const memo = state.memos.get(it.id) || '';
+  if (isDeleted(it)) {
+    return `<div class="item done deleted" data-id="${esc(it.id)}">
+      <div class="item-h"><span class="no">No.${it.no ?? '-'}</span>
+        <span class="nm">${esc(it.name || '(名称なし)')}</span>
+        <button class="edit-btn" data-item="${esc(it.id)}">取り消す</button></div>
+      <div class="spot">採取箇所：${esc(it.spot || '－')}</div>
+      <div class="del-note">🗑 この項目を写真ごと削除します（Excelでは空欄になります）</div>
+      <input class="memo" data-item="${esc(it.id)}" placeholder="メモ（削除の理由など）" value="${esc(memo)}">
+    </div>`;
+  }
+  const ed = state.edits.get(it.id);
+  const nameChanged = ed && ed.name !== it.name, spotChanged = ed && ed.spot !== it.spot;
+  const old = (changed, v) => changed ? `<span class="old">（旧：${esc(v || '－')}）</span>` : '';
   return `<div class="item ${itemDone(it) ? 'done' : ''}" data-id="${esc(it.id)}">
-    <div class="item-h"><span class="no">No.${it.no ?? '-'}</span><span class="nm">${esc(it.name || '(名称なし)')}</span></div>
-    <div class="spot">採取箇所：${esc(it.spot || '－')}</div>
+    <div class="item-h"><span class="no">No.${it.no ?? '-'}</span>
+      <span class="nm ${nameChanged ? 'chg' : ''}">${esc(curName(it) || '(名称なし)')}${old(nameChanged, it.name)}</span>
+      <button class="edit-btn" data-item="${esc(it.id)}" aria-label="名称の変更・項目の削除">変更・削除</button></div>
+    <div class="spot">採取箇所：<span class="${spotChanged ? 'chg' : ''}">${esc(curSpot(it) || '－')}</span>${old(spotChanged, it.spot)}</div>
     <div class="frames">${frameHtml(it, 0)}${frameHtml(it, 1)}</div>
     <input class="memo" data-item="${esc(it.id)}" placeholder="メモ（気づいたこと・新しい機械など）" value="${esc(memo)}">
   </div>`;
@@ -203,7 +233,7 @@ function openSheet(itemId, frame) {
   state.sheet = { item: it, frame };
   const fr = it.frames[frame] || { photos: 0 };
   const a = state.actions.get(akey(it.id, frame));
-  $('sheetTitle').textContent = `No.${it.no ?? '-'} ${it.name || ''}（${it.spot || '－'}）・${SIDE_LABEL[frame]}の写真`;
+  $('sheetTitle').textContent = `No.${it.no ?? '-'} ${curName(it) || ''}（${curSpot(it) || '－'}）・${SIDE_LABEL[frame]}の写真`;
   $('prevBox').innerHTML = fr.thumb ? `<img src="${fr.thumb}" alt="">` : '写真なし';
   if (a?.blob) $('newBox').innerHTML = `<img src="${state.urls.get(akey(it.id, frame))}" alt="">`;
   else if (a?.action === 'delete') $('newBox').textContent = '削除する';
@@ -214,6 +244,70 @@ function openSheet(itemId, frame) {
   $('sheet').classList.remove('hidden');
 }
 function closeSheet() { $('sheet').classList.add('hidden'); state.sheet = null; }
+
+// ---------------- 名称・採取箇所の変更 ----------------
+function openEdit(itemId) {
+  const it = allItems().find(i => i.id === itemId); if (!it) return;
+  state.editing = it;
+  const del = isDeleted(it);
+  $('editTitle').textContent = del ? `No.${it.no ?? '-'} は削除する予定です` : `No.${it.no ?? '-'} の名称・採取箇所を変更`;
+  $('editOldName').textContent = it.name || '－';
+  $('editOldSpot').textContent = it.spot || '－';
+  $('editName').value = curName(it);
+  $('editSpot').value = curSpot(it);
+  $('editFields').classList.toggle('hidden', del);
+  $('editSave').classList.toggle('hidden', del);
+  $('editReset').classList.toggle('hidden', del || !state.edits.has(it.id));
+  $('itemDelete').classList.toggle('hidden', del);
+  $('itemUndelete').classList.toggle('hidden', !del);
+  $('editDlg').classList.remove('hidden');
+}
+
+async function deleteItem() {
+  const it = state.editing; if (!it) return;
+  const photos = (it.frames || []).reduce((s, f) => s + (f.photos || 0), 0);
+  if (!confirm(`No.${it.no ?? '-'} ${it.name}（${it.spot || '－'}）を、写真${photos}枚と丸・矢印の印ごと削除します。\n` +
+    'Excelではこの項目の欄が空欄になります。\n（反映するまでは「取り消す」で元に戻せます）')) return;
+  // この項目の写真の指示は不要になるので消す
+  for (const f of [0, 1]) if (state.actions.has(akey(it.id, f))) await clearAction(it, f);
+  const key = `${state.book}|${it.id}`;
+  await idb.put('edits', { key, book: state.book, itemId: it.id, name: it.name, spot: it.spot, deleted: true });
+  state.edits.set(it.id, { name: it.name, spot: it.spot, deleted: true });
+  await touch(state.book);
+  closeEdit(); render();
+  toast(`No.${it.no ?? '-'} を削除する予定にしました`);
+}
+async function undeleteItem() {
+  const it = state.editing; if (!it) return;
+  await idb.del('edits', `${state.book}|${it.id}`); state.edits.delete(it.id);
+  await touch(state.book);
+  closeEdit(); render();
+  toast(`No.${it.no ?? '-'} の削除を取り消しました`);
+}
+function closeEdit() { $('editDlg').classList.add('hidden'); state.editing = null; }
+
+async function saveEdit() {
+  const it = state.editing; if (!it) return;
+  const name = $('editName').value.trim(), spot = $('editSpot').value.trim();
+  if (!name) { alert('機械名称を入力してください'); return; }
+  const key = `${state.book}|${it.id}`;
+  if (name === it.name && spot === it.spot) {
+    await idb.del('edits', key); state.edits.delete(it.id);
+  } else {
+    await idb.put('edits', { key, book: state.book, itemId: it.id, name, spot });
+    state.edits.set(it.id, { name, spot });
+  }
+  await touch(state.book);
+  closeEdit(); render();
+  toast(`No.${it.no ?? '-'} の名称・採取箇所を保存しました`);
+}
+async function resetEdit() {
+  const it = state.editing; if (!it) return;
+  await idb.del('edits', `${state.book}|${it.id}`); state.edits.delete(it.id);
+  await touch(state.book);
+  closeEdit(); render();
+  toast('名称・採取箇所を元に戻しました');
+}
 
 async function shrinkImage(file) {
   let src, w, h;
@@ -283,6 +377,7 @@ async function importList(file) {
     // 新しいリストに無い項目の指示は残さない
     const ids = new Set(list.sheets.flatMap(s => s.items.map(i => i.id)));
     for (const a of await idb.byBook('actions', list.book)) if (!ids.has(a.itemId)) await idb.del('actions', a.key);
+    for (const ed of await idb.byBook('edits', list.book)) if (!ids.has(ed.itemId)) await idb.del('edits', ed.key);
     localStorage.setItem('currentBook', list.book);
     if (navigator.storage?.persist) { try { await navigator.storage.persist(); } catch { } }
     await loadAll();
@@ -307,10 +402,10 @@ async function buildExport() {
   const actions = [];
   const used = new Set();
   for (const a of state.actions.values()) {
-    const it = byId.get(a.itemId); if (!it) continue;
+    const it = byId.get(a.itemId); if (!it || isDeleted(it)) continue;
     let file = null;
     if (a.blob) {
-      let base = `${it.sheet}_No${String(it.no ?? 0).padStart(2, '0')}_${SIDE_LABEL[a.frame]}_${safeName(it.name)}_${safeName(it.spot)}`;
+      let base = `${it.sheet}_No${String(it.no ?? 0).padStart(2, '0')}_${SIDE_LABEL[a.frame]}_${safeName(curName(it))}_${safeName(curSpot(it))}`;
       let name = `${base}.jpg`, n = 2;
       while (used.has(name)) name = `${base}_${n++}.jpg`;
       used.add(name);
@@ -326,15 +421,25 @@ async function buildExport() {
   actions.sort((x, y) => (x.no ?? 9999) - (y.no ?? 9999) || x.frame - y.frame);
   const memos = items.filter(i => (state.memos.get(i.id) || '').trim())
     .map(i => ({ itemId: i.id, sheet: i.sheet, no: i.no, room: i.room, name: i.name, spot: i.spot, memo: state.memos.get(i.id).trim() }));
+  // 名称・採取箇所の変更 (name/spot は撮影リスト作成時の値。反映時の照合に使う)
+  const edits = items.filter(i => state.edits.has(i.id) && !isDeleted(i)).map(i => ({
+    itemId: i.id, sheet: i.sheet, row: i.row, col: i.col, no: i.no, room: i.room,
+    name: i.name, spot: i.spot, newName: curName(i), newSpot: curSpot(i),
+  }));
+  // 項目ごとの削除
+  const deletes = items.filter(isDeleted).map(i => ({
+    itemId: i.id, sheet: i.sheet, row: i.row, col: i.col, no: i.no, room: i.room,
+    name: i.name, spot: i.spot,
+  }));
   const result = {
-    kind: 'photo-results', version: 1,
+    kind: 'photo-results', version: 3,
     book: list.book, listExportedAt: list.exportedAt,
-    exportedAt: new Date().toISOString(), actions, memos,
+    exportedAt: new Date().toISOString(), actions, edits, deletes, memos,
   };
   files.unshift({ name: '撮影結果.json', data: JSON.stringify(result, null, 2) });
   const zip = await makeZip(files);
   const fname = `撮影結果_${safeName(shortBook(list.book))}_${stamp()}.zip`;
-  return { zip, fname, count: actions.length, memoCount: memos.length };
+  return { zip, fname, count: actions.length + edits.length + deletes.length, memoCount: memos.length };
 }
 
 async function markExported() {
@@ -343,7 +448,7 @@ async function markExported() {
 
 async function doExport(share) {
   if (!state.book) return;
-  if (state.actions.size === 0 && !confirm('撮影や削除の指示がまだありません。メモだけを書き出しますか？')) return;
+  if (state.actions.size === 0 && state.edits.size === 0 && !confirm('撮影や削除の指示がまだありません。メモだけを書き出しますか？')) return;
   busy(true, '書き出し中…');
   try {
     const { zip, fname, count, memoCount } = await buildExport();
@@ -371,7 +476,17 @@ function bind() {
   $('bookSel').onchange = e => { state.book = e.target.value; loadBook(); };
   $('onlyTodo').onchange = () => render();
   $('roomChips').onclick = e => { const b = e.target.closest('.chip'); if (!b) return; state.room = b.dataset.room; render(); window.scrollTo(0, 0); };
-  $('list').onclick = e => { const b = e.target.closest('.frame'); if (b) openSheet(b.dataset.item, +b.dataset.frame); };
+  $('list').onclick = e => {
+    const eb = e.target.closest('.edit-btn'); if (eb) { openEdit(eb.dataset.item); return; }
+    const b = e.target.closest('.frame'); if (b) openSheet(b.dataset.item, +b.dataset.frame);
+  };
+  $('actEdit').onclick = () => { const id = state.sheet.item.id; closeSheet(); openEdit(id); };
+  $('editSave').onclick = saveEdit;
+  $('editReset').onclick = resetEdit;
+  $('itemDelete').onclick = deleteItem;
+  $('itemUndelete').onclick = undeleteItem;
+  $('editClose').onclick = closeEdit;
+  $('editDlg').onclick = e => { if (e.target.id === 'editDlg') closeEdit(); };
   $('list').addEventListener('change', async e => {
     if (!e.target.classList.contains('memo')) return;
     const id = e.target.dataset.item, text = e.target.value;
@@ -422,7 +537,7 @@ function bind() {
     const m = await getMeta(state.book);
     const warn = m.changedAt > m.exportedAt ? '\n\n※まだ書き出していない指示があります！' : '';
     if (!confirm(`「${shortBook(state.book)}」の撮影写真・指示・メモをすべて消去します。元に戻せません。${warn}`)) return;
-    await idb.delBook('actions', state.book); await idb.delBook('memos', state.book);
+    await idb.delBook('actions', state.book); await idb.delBook('memos', state.book); await idb.delBook('edits', state.book);
     await idb.put('meta', { key: state.book, changedAt: 0, exportedAt: 0 });
     await loadBook(); toast('消去しました');
   };
@@ -430,7 +545,7 @@ function bind() {
     $('menu').classList.add('hidden');
     if (!state.book) return;
     if (!confirm(`「${shortBook(state.book)}」を撮影リストから外します。撮影写真・指示も消えます。元に戻せません。`)) return;
-    await idb.delBook('actions', state.book); await idb.delBook('memos', state.book);
+    await idb.delBook('actions', state.book); await idb.delBook('memos', state.book); await idb.delBook('edits', state.book);
     await idb.del('lists', state.book); await idb.del('meta', state.book);
     localStorage.removeItem('currentBook');
     await loadAll(); toast('外しました');

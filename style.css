@@ -66,6 +66,21 @@ main { padding: 8px 10px; }
 .no { font-weight: 700; color: var(--muted); min-width: 2.6em; }
 .nm { font-weight: 700; flex: 1; }
 .spot { color: var(--muted); font-size: 14px; }
+.chg { color: #b25b00; }
+.item.deleted { border-color: var(--del); background: #fdf3f2; }
+.item.deleted .nm, .item.deleted .spot { text-decoration: line-through; color: var(--muted); }
+.del-note { margin-top: 6px; padding: 8px; border-radius: 6px; background: #fff; border: 1px dashed var(--del); color: var(--del); font-size: 14px; font-weight: 700; }
+.old { color: var(--muted); font-size: 12px; font-weight: 400; margin-left: 4px; text-decoration: line-through; }
+.edit-btn {
+  border: 1px solid var(--line); background: #fff; color: var(--ink);
+  border-radius: 8px; padding: 4px 10px; font-size: 13px; flex: none; white-space: nowrap;
+}
+.fld { display: block; font-size: 13px; color: var(--muted); margin-top: 10px; }
+.fld input {
+  display: block; width: 100%; margin-top: 4px; padding: 10px; font: inherit; font-size: 17px;
+  border: 1px solid var(--line); border-radius: 8px; color: var(--ink); background: #fff;
+}
+.was { display: block; font-size: 12px; margin-top: 2px; }
 .frames { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .frame {
   position: relative; aspect-ratio: 4 / 3; border-radius: 8px; overflow: hidden;

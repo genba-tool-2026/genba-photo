@@ -51,7 +51,32 @@
       <button id="actGallery" class="big">🖼 撮った写真から選ぶ</button>
       <button id="actDelete" class="danger big">🗑 この写真を削除する</button>
       <button id="actUndo" class="big">↩ 指示を取り消す（前回のまま）</button>
+      <button id="actEdit" class="big">✏ 機械名称・採取箇所を変更</button>
       <button id="actClose" class="ghost big">閉じる</button>
+    </div>
+  </div>
+</div>
+
+<!-- 機械名称・採取箇所の変更 -->
+<div id="editDlg" class="sheet hidden" role="dialog" aria-modal="true">
+  <div class="sheet-body">
+    <div class="sheet-title" id="editTitle"></div>
+    <div id="editFields">
+      <label class="fld">機械名称
+        <input id="editName" type="text" autocomplete="off">
+        <span class="was">元：<span id="editOldName"></span></span>
+      </label>
+      <label class="fld">採取箇所
+        <input id="editSpot" type="text" autocomplete="off">
+        <span class="was">元：<span id="editOldSpot"></span></span>
+      </label>
+    </div>
+    <div class="sheet-actions">
+      <button id="editSave" class="primary big">保存</button>
+      <button id="editReset" class="big">↩ 元の名称に戻す</button>
+      <button id="itemDelete" class="danger big">🗑 この項目を写真ごと削除</button>
+      <button id="itemUndelete" class="primary big">↩ 削除を取り消す</button>
+      <button id="editClose" class="ghost big">閉じる</button>
     </div>
   </div>
 </div>
