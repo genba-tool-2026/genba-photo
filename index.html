@@ -81,6 +81,26 @@
   </div>
 </div>
 
+<!-- 新しい項目の追加 -->
+<div id="addDlg" class="sheet hidden" role="dialog" aria-modal="true">
+  <div class="sheet-body">
+    <div class="sheet-title" id="addTitle"></div>
+    <label class="fld">機械名称
+      <input id="addName" type="text" autocomplete="off" placeholder="例：ミキサー">
+    </label>
+    <label class="fld">採取箇所
+      <input id="addSpot" type="text" autocomplete="off" placeholder="例：羽根">
+    </label>
+    <label class="fld">入れる場所
+      <select id="addPos"></select>
+    </label>
+    <div class="sheet-actions">
+      <button id="addSave" class="primary big">追加する</button>
+      <button id="addClose" class="ghost big">やめる</button>
+    </div>
+  </div>
+</div>
+
 <!-- メニュー -->
 <div id="menu" class="sheet hidden" role="dialog" aria-modal="true">
   <div class="sheet-body">
