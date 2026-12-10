@@ -1,5 +1,5 @@
 // 電波がなくても起動できるよう、アプリ本体を端末に保存しておく
-const CACHE = 'genba-photo-v4';
+const CACHE = 'genba-photo-v5';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'zip.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {

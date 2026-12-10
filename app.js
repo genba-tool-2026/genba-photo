@@ -73,12 +73,17 @@ const state = {
   edits: new Map(),     // itemId -> {name, spot, deleted}  (既存項目の変更・削除)
   newItems: new Map(),  // itemId -> 新しい項目
   order: {},            // groupKey -> [itemId...]  (部屋ごとの並び)
+  rooms: emptyRooms(),  // 部屋の変更 {edits:{key:新しい名前}, deleted:{key:true}, added:[{key,sheet,id,name}], order:{sheet:[key...]}}
+  roomReorder: null,    // 部屋の並べ替え中のシート名
+  roomEditing: null,    // 部屋ダイアログの対象 groupKey
   editing: null,        // 名称変更ダイアログの対象 item
   room: '',             // 部屋フィルタ (groupKey, '' = すべて)
   reorder: null,        // 並べ替え中の groupKey
   sheet: null,          // 操作パネルの対象 {item, frame}
 };
 
+function emptyRooms() { return { edits: {}, deleted: {}, added: [], order: {} }; }
+const ROOM_NAME_MAX = 8;   // 部屋_TBL の決まり (検査表のシート名に使われる)
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const akey = (itemId, frame) => `${itemId}|${frame}`;
@@ -99,6 +104,7 @@ function allItems() {
   return base.concat([...state.newItems.values()]);
 }
 function findItem(id) { return allItems().find(i => i.id === id); }
+function roomName(it) { return state.rooms.edits[groupKey(it)] ?? state.rooms.added.find(r => r.key === groupKey(it))?.name ?? it.room; }
 function labelNo(it) { return it.isNew ? '新規' : `No.${it.no ?? '-'}`; }
 
 // 部屋ごとのまとまり (Excelでの部屋の順)。各まとまりの items は並べ替え後の順
@@ -110,6 +116,10 @@ function groups() {
     if (!map.has(k)) map.set(k, { key: k, sheet: it.sheet, roomId: it.roomId, room: it.room || '(部屋なし)', base: [], items: [] });
     map.get(k).base.push(it);
   }
+  // 新しい部屋 (項目がまだ無くても表示する)
+  for (const r of state.rooms.added) {
+    if (!map.has(r.key)) map.set(r.key, { key: r.key, sheet: r.sheet, roomId: r.id, room: r.name, isNew: true, base: [], items: [] });
+  }
   for (const it of items.filter(i => i.isNew)) {
     const g = map.get(groupKey(it)); if (g) g.base.push(it);
   }
@@ -118,8 +128,39 @@ function groups() {
     const saved = (state.order[g.key] || []).filter(id => byId.has(id));
     const rest = g.base.filter(i => !saved.includes(i.id));
     g.items = saved.map(id => byId.get(id)).concat(rest);
+    g.name = state.rooms.edits[g.key] ?? g.room;            // 表示する部屋名 (変更後)
+    g.renamed = !g.isNew && state.rooms.edits[g.key] !== undefined && state.rooms.edits[g.key] !== g.room;
+    g.deleted = !!state.rooms.deleted[g.key];
   }
-  return [...map.values()];
+  // 部屋の並び (シートごと)
+  const all = [...map.values()];
+  const out = [];
+  for (const sheet of [...new Set(all.map(g => g.sheet))]) {
+    const sgs = all.filter(g => g.sheet === sheet);
+    const saved = (state.rooms.order[sheet] || []).map(k => sgs.find(g => g.key === k)).filter(Boolean);
+    out.push(...saved, ...sgs.filter(g => !saved.includes(g)));
+  }
+  return out;
+}
+// 既存の部屋の順番が変わったか
+function roomOrderChanged(gs, sheet) {
+  const ex = gs.filter(g => g.sheet === sheet && !g.isNew && !g.deleted).map(g => g.key);
+  const def = [...ex].sort((a, b) => roomDefaultPos(a) - roomDefaultPos(b));
+  return ex.join(',') !== def.join(',');
+}
+function roomDefaultPos(key) {
+  const its = allItems().filter(i => !i.isNew && groupKey(i) === key);
+  return its.length ? Math.min(...its.map(i => i.pos)) : 1e12;
+}
+// シートに並べ替え (部屋・項目)・追加・削除の変更があるか → Excelで詰め直しが必要
+function sheetChanged(gs, sheet) {
+  const sgs = gs.filter(g => g.sheet === sheet);
+  return roomOrderChanged(gs, sheet) || sgs.some(g => (g.deleted && !g.isNew) || (!g.deleted && groupChanged(g)));
+}
+function roomChangeCount(gs) {
+  const sheets = [...new Set(gs.map(g => g.sheet))];
+  return gs.filter(g => g.renamed).length + gs.filter(g => g.deleted && !g.isNew).length
+    + gs.filter(g => g.isNew).length + sheets.filter(s => roomOrderChanged(gs, s)).length;
 }
 // 既存の項目の順番が変わったか、新しい項目があるか
 function groupChanged(g) {
@@ -137,6 +178,11 @@ function groupReordered(g) {
 // ---------------- meta (書き出し状態・並び順) ----------------
 async function getMeta(book) { return (await idb.get('meta', book)) || { key: book, changedAt: 0, exportedAt: 0 }; }
 async function touch(book) { const m = await getMeta(book); m.changedAt = Date.now(); await idb.put('meta', m); }
+async function saveRooms() {
+  const m = await getMeta(state.book);
+  m.rooms = state.rooms; m.changedAt = Date.now();
+  await idb.put('meta', m);
+}
 async function saveOrder(key, ids) {
   state.order[key] = ids;
   const m = await getMeta(state.book);
@@ -156,7 +202,7 @@ async function loadAll() {
 async function loadBook() {
   for (const u of state.urls.values()) URL.revokeObjectURL(u);
   state.actions.clear(); state.urls.clear(); state.memos.clear(); state.edits.clear(); state.newItems.clear();
-  state.order = {}; state.reorder = null;
+  state.order = {}; state.reorder = null; state.rooms = emptyRooms(); state.roomReorder = null;
   if (state.book) {
     localStorage.setItem('currentBook', state.book);
     for (const a of await idb.byBook('actions', state.book)) {
@@ -168,7 +214,9 @@ async function loadBook() {
       if (ed.isNew) state.newItems.set(ed.itemId, newItemObj(ed));
       else state.edits.set(ed.itemId, { name: ed.name, spot: ed.spot, deleted: !!ed.deleted });
     }
-    state.order = (await getMeta(state.book)).order || {};
+    const meta = await getMeta(state.book);
+    state.order = meta.order || {};
+    state.rooms = { ...emptyRooms(), ...(meta.rooms || {}) };
   }
   state.room = '';
   render();
@@ -186,15 +234,15 @@ function shortBook(name) {
   return name.replace(/\.(xls|xlsm|xlsx)$/i, '').replace(/^[■●◆◎○]?新?REC10_?/, '').replace(/作業場検査チェック表_?/, ' ');
 }
 
-function itemDone(it) { return it.isNew || [0, 1].some(f => state.actions.has(akey(it.id, f))) || state.edits.has(it.id); }
+function itemDone(it) { return it.isNew || isDeleted(it) || [0, 1].some(f => state.actions.has(akey(it.id, f))) || state.edits.has(it.id); }
 // 変更後の名称・採取箇所 (変更がなければ元のまま)
 function curName(it) { return state.edits.get(it.id)?.name ?? it.name; }
 function curSpot(it) { return state.edits.get(it.id)?.spot ?? it.spot; }
 // 項目ごと削除する指示があるか
-function isDeleted(it) { return !!state.edits.get(it.id)?.deleted; }
+function isDeleted(it) { return !!state.edits.get(it.id)?.deleted || !!state.rooms.deleted[groupKey(it)]; }
 
 function countChanges(gs) {
-  return state.actions.size + state.edits.size + state.newItems.size + gs.filter(groupReordered).length;
+  return state.actions.size + state.edits.size + state.newItems.size + gs.filter(groupReordered).length + roomChangeCount(gs);
 }
 
 async function render() {
@@ -205,12 +253,12 @@ async function render() {
 
   const gs = groups();
   const items = gs.flatMap(g => g.items);
-  $('empty').classList.toggle('hidden', items.length > 0);
+  $('empty').classList.toggle('hidden', gs.length > 0);
   $('exportBtn').disabled = items.length === 0;
 
   // 部屋チップ
   $('roomChips').innerHTML = items.length ? [`<button class="chip ${state.room === '' ? 'on' : ''}" data-room="">すべて</button>`,
-    ...gs.map(g => `<button class="chip ${state.room === g.key ? 'on' : ''}" data-room="${esc(g.key)}">${esc(g.room)}</button>`)].join('') : '';
+    ...gs.map(g => `<button class="chip ${state.room === g.key ? 'on' : ''} ${g.deleted ? 'del' : ''}" data-room="${esc(g.key)}">${esc(g.name)}</button>`)].join('') : '';
 
   // 進捗
   const done = items.filter(itemDone).length;
@@ -224,23 +272,42 @@ async function render() {
     $('unsaved').classList.toggle('hidden', !(nAct > 0 && m.changedAt > m.exportedAt));
   } else $('unsaved').classList.add('hidden');
 
-  // 並べ替え画面
-  const rg = state.reorder && gs.find(g => g.key === state.reorder);
-  document.body.classList.toggle('reordering', !!rg);
+  // 並べ替え画面 (部屋の中の項目 / 部屋そのもの)
+  const rg = state.reorder && gs.find(g => g.key === state.reorder && !g.deleted);
+  const rs = !rg && state.roomReorder && gs.some(g => g.sheet === state.roomReorder) ? state.roomReorder : null;
+  document.body.classList.toggle('reordering', !!(rg || rs));
   if (rg) { $('list').innerHTML = reorderHtml(rg); return; }
-  state.reorder = null;
+  if (rs) { $('list').innerHTML = roomReorderHtml(gs, rs); return; }
+  state.reorder = null; state.roomReorder = null;
 
   // 一覧 (部屋ごと)
   const onlyTodo = $('onlyTodo').checked;
   const html = [];
+  let lastSheet = null;
   for (const g of gs) {
+    if (!state.room && g.sheet !== lastSheet) {
+      lastSheet = g.sheet;
+      const tag = roomOrderChanged(gs, g.sheet) ? '<span class="tag">部屋の順番変更あり</span>' : '';
+      html.push(`<div class="sheet-bar"><span>${esc(g.sheet)}シート${tag}</span>
+        <button class="rooms-btn" data-sheet="${esc(g.sheet)}">部屋の並べ替え・追加</button></div>`);
+    }
     if (state.room && state.room !== g.key) continue;
+    if (g.deleted) {
+      html.push(`<div class="room-h deleted"><span class="rn">${esc(g.name)}<span class="tag del">部屋ごと削除</span></span>
+        <button class="room-btn" data-key="${esc(g.key)}">取り消す</button></div>
+        <div class="del-note room-del">🗑 この部屋の ${g.items.length} 項目を、写真ごと削除します</div>`);
+      continue;
+    }
     const its = g.items.filter(it => !onlyTodo || !itemDone(it));
-    if (!its.length && onlyTodo) continue;
+    if (!its.length && onlyTodo && !g.isNew) continue;
     const d = g.items.filter(itemDone).length;
-    const tag = groupChanged(g) ? '<span class="tag">並び変更あり</span>' : '';
-    html.push(`<div class="room-h"><span class="rn">${esc(g.room)}${tag}</span><span class="cnt">${d}/${g.items.length}</span>
+    const tags = (g.isNew ? '<span class="tag new">新しい部屋</span>' : '')
+      + (g.renamed ? `<span class="tag">旧：${esc(g.room)}</span>` : '')
+      + (!g.isNew && groupChanged(g) ? '<span class="tag">並び変更あり</span>' : '');
+    html.push(`<div class="room-h"><span class="rn ${g.renamed ? 'chg' : ''}">${esc(g.name)}${tags}</span><span class="cnt">${d}/${g.items.length}</span>
+      <button class="room-btn" data-key="${esc(g.key)}">部屋</button>
       <button class="reorder-btn" data-key="${esc(g.key)}">並べ替え・追加</button></div>`);
+    if (!g.items.length) html.push('<p class="empty-room">まだ項目がありません。「並べ替え・追加」→「＋ この部屋に新しい項目を追加」で追加してください。</p>');
     for (const it of its) html.push(itemHtml(it));
   }
   if (items.length && !html.length) html.push('<p class="empty">表示する項目はありません。</p>');
@@ -309,7 +376,7 @@ function reorderHtml(g) {
   }).join('');
   const nDel = g.items.filter(isDeleted).length;
   return `<div class="ro-panel">
-    <div class="ro-head"><b>並べ替え・追加：${esc(g.room)}</b><button id="roDone" class="primary">完了</button></div>
+    <div class="ro-head"><b>並べ替え・追加：${esc(g.name)}</b><button id="roDone" class="primary">完了</button></div>
     <p class="small">「≡」を押したまま上下に動かすか、▲▼で順番を変えます。番号はExcelに反映したあと、並び順に振り直されます。</p>
     <ul id="roList" data-key="${esc(g.key)}">${rows}</ul>
     ${nDel ? `<p class="small">削除する予定の ${nDel} 項目はここには出ません。</p>` : ''}
@@ -325,6 +392,183 @@ async function saveOrderFromDom() {
   const shownIds = [...ul.querySelectorAll('.ro-item')].map(li => li.dataset.id);
   const deletedIds = g.items.filter(isDeleted).map(i => i.id);
   await saveOrder(key, shownIds.concat(deletedIds));
+}
+
+function saveFromDom(ul) { return ul.id === 'rsList' ? saveRoomOrderFromDom() : saveOrderFromDom(); }
+
+// ---------------- 部屋の並べ替え・追加・名前の変更・削除 ----------------
+function roomReorderHtml(gs, sheet) {
+  const sgs = gs.filter(g => g.sheet === sheet);
+  const live = sgs.filter(g => !g.deleted);
+  const rows = live.map((g, idx, arr) => `<li class="ro-item ${g.isNew ? 'new' : ''}" data-id="${esc(g.key)}">
+      <span class="handle" aria-label="ドラッグして移動">≡</span>
+      <span class="ro-txt">${esc(g.name)}<small>${g.isNew ? '新しい部屋・' : ''}${g.items.filter(i => !isDeleted(i)).length} 項目</small></span>
+      <button class="ro-up" ${idx === 0 ? 'disabled' : ''} aria-label="上へ">▲</button>
+      <button class="ro-dn" ${idx === arr.length - 1 ? 'disabled' : ''} aria-label="下へ">▼</button>
+    </li>`).join('');
+  const nDel = sgs.length - live.length;
+  return `<div class="ro-panel">
+    <div class="ro-head"><b>部屋の並べ替え・追加（${esc(sheet)}）</b><button id="rsDone" class="primary">完了</button></div>
+    <p class="small">「≡」を押したまま上下に動かすか、▲▼で部屋の順番を変えます。Excelでは部屋ごとに新しいページから、この順番で並びます。</p>
+    <ul id="rsList" data-sheet="${esc(sheet)}">${rows}</ul>
+    ${nDel ? `<p class="small">削除する予定の ${nDel} 部屋はここには出ません。</p>` : ''}
+    <button id="rsAdd" class="primary big">＋ 新しい部屋を追加</button>
+    ${roomOrderChanged(gs, sheet) ? '<button id="rsReset" class="big">↩ 元の順番に戻す</button>' : ''}
+  </div>`;
+}
+async function saveRoomOrderFromDom() {
+  const ul = $('rsList'); if (!ul) return;
+  const sheet = ul.dataset.sheet;
+  const shown = [...ul.querySelectorAll('.ro-item')].map(li => li.dataset.id);
+  const rest = groups().filter(g => g.sheet === sheet && !shown.includes(g.key)).map(g => g.key);
+  state.rooms.order[sheet] = shown.concat(rest);
+  await saveRooms();
+}
+// 部屋名の決まり: 8文字以下、シート名に使えない文字なし、ほかの部屋と同じ名前にしない
+function roomNameError(name, sheet, selfKey, allowRegistered) {
+  if (!name) return '部屋名を入力してください';
+  if (name.length > ROOM_NAME_MAX) return `部屋名は ${ROOM_NAME_MAX} 文字以下にしてください（今 ${name.length} 文字）`;
+  if (/[:\\/?*\[\]]/.test(name)) return '部屋名に : \\ / ? * [ ] は使えません';
+  const gs = groups().filter(g => g.sheet === sheet && g.key !== selfKey);
+  if (gs.some(g => g.name === name && !g.deleted)) return `「${name}」という部屋はすでにあります`;
+  const reg = tblRooms(sheet).filter(r => r.name === name);
+  const self = groups().find(g => g.key === selfKey);
+  if (reg.length && !allowRegistered && !(self && reg.some(r => String(r.id) === String(self.roomId)))) {
+    return `「${name}」は部屋の一覧（部屋_TBL）に登録済みの名前です。別の名前にしてください`;
+  }
+  return '';
+}
+// 撮影リストに入っている部屋_TBL の部屋 (ID 1～15)
+function tblRooms(sheet) { return currentList()?.sheets.find(s => s.name === sheet)?.rooms || []; }
+// 部屋_TBL に登録済みで、今シートで使っていない部屋
+function unusedRegisteredRooms(sheet) {
+  const gs = groups().filter(g => g.sheet === sheet);
+  return tblRooms(sheet).filter(r => r.name && !gs.some(g => (!g.isNew && String(g.roomId) === String(r.id) && !g.deleted) || g.name === r.name));
+}
+function freeRoomSlots(sheet) {
+  const t = tblRooms(sheet); if (!t.length) return Infinity;   // 古い撮影リストでは数えられない
+  const regNames = new Set(t.map(r => r.name).filter(Boolean));
+  const newOnes = state.rooms.added.filter(r => r.sheet === sheet && !regNames.has(r.name)).length;
+  return t.filter(r => !r.name).length - newOnes;
+}
+
+function openRoomAdd() {
+  const sheet = state.roomReorder; if (!sheet) return;
+  const live = groups().filter(g => g.sheet === sheet && !g.deleted);
+  $('roomAddName').value = '';
+  $('roomAddErr').textContent = '';
+  const regs = unusedRegisteredRooms(sheet);
+  $('roomAddReg').innerHTML = regs.length
+    ? '<span class="small">登録済みの部屋から選ぶ：</span>' + regs.map(r => `<button class="chip pick" data-name="${esc(r.name)}">${esc(r.name)}</button>`).join('')
+    : '';
+  const free = freeRoomSlots(sheet);
+  $('roomAddInfo').textContent = free === Infinity ? '' : `新しい名前で追加できるのは、あと ${Math.max(0, free)} 部屋です（部屋_TBL の空き）。`;
+  $('roomAddPos').innerHTML = `<option value="0">一番上</option>` +
+    live.map((g, i) => `<option value="${i + 1}">${esc(g.name)} の後ろ</option>`).join('');
+  $('roomAddPos').value = String(live.length);
+  $('roomAddDlg').classList.remove('hidden');
+}
+function closeRoomAdd() { $('roomAddDlg').classList.add('hidden'); }
+async function saveRoomAdd() {
+  const sheet = state.roomReorder; if (!sheet) return;
+  const name = $('roomAddName').value.trim();
+  const registered = tblRooms(sheet).some(r => r.name === name);
+  const err = roomNameError(name, sheet, null, true)
+    || (!registered && freeRoomSlots(sheet) <= 0 ? '部屋_TBL に空きがないため、新しい名前の部屋は追加できません（最大15部屋）' : '');
+  if (err) { $('roomAddErr').textContent = err; return; }
+  const id = `new-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const key = `${sheet}|${id}`;
+  state.rooms.added.push({ key, sheet, id, name });
+  const live = groups().filter(g => g.sheet === sheet && !g.deleted && g.key !== key).map(g => g.key);
+  const pos = Math.max(0, Math.min(live.length, +$('roomAddPos').value));
+  live.splice(pos, 0, key);
+  const rest = groups().filter(g => g.sheet === sheet && !live.includes(g.key)).map(g => g.key);
+  state.rooms.order[sheet] = live.concat(rest);
+  await saveRooms();
+  closeRoomAdd();
+  // そのまま新しい部屋の項目追加へ
+  state.roomReorder = null; state.reorder = key;
+  render(); window.scrollTo(0, 0);
+  toast(`部屋「${name}」を追加しました。項目を追加してください`, 3500);
+}
+
+function openRoom(key) {
+  const g = groups().find(x => x.key === key); if (!g) return;
+  state.roomEditing = key;
+  $('roomTitle').textContent = g.deleted ? `部屋「${g.name}」は削除する予定です` : `部屋「${g.name}」`;
+  $('roomName').value = g.name;
+  $('roomErr').textContent = '';
+  $('roomOld').textContent = g.isNew ? '（新しい部屋）' : g.room;
+  $('roomFields').classList.toggle('hidden', g.deleted);
+  $('roomSave').classList.toggle('hidden', g.deleted);
+  $('roomReset').classList.toggle('hidden', g.deleted || !g.renamed);
+  $('roomDelete').classList.toggle('hidden', g.deleted);
+  $('roomDelete').textContent = g.isNew ? '🗑 この新しい部屋を取りやめる' : '🗑 この部屋を項目・写真ごと削除';
+  $('roomUndelete').classList.toggle('hidden', !g.deleted);
+  $('roomDlg').classList.remove('hidden');
+}
+function closeRoom() { $('roomDlg').classList.add('hidden'); state.roomEditing = null; }
+async function saveRoomName() {
+  const g = groups().find(x => x.key === state.roomEditing); if (!g) return;
+  const name = $('roomName').value.trim();
+  const err = roomNameError(name, g.sheet, g.key, g.isNew);
+  if (err) { $('roomErr').textContent = err; return; }
+  if (g.isNew) {
+    const r = state.rooms.added.find(x => x.key === g.key); r.name = name;
+    // 新しい部屋の項目の部屋名もそろえる
+    for (const it of g.items.filter(i => i.isNew)) {
+      const rec = await idb.get('edits', `${state.book}|${it.id}`);
+      if (rec) { rec.room = name; await idb.put('edits', rec); state.newItems.set(it.id, newItemObj(rec)); }
+    }
+  } else if (name === g.room) delete state.rooms.edits[g.key];
+  else state.rooms.edits[g.key] = name;
+  await saveRooms();
+  closeRoom(); render();
+  toast(`部屋名を「${name}」にしました`);
+}
+async function resetRoomName() {
+  const g = groups().find(x => x.key === state.roomEditing); if (!g) return;
+  delete state.rooms.edits[g.key];
+  await saveRooms(); closeRoom(); render();
+  toast('部屋名を元に戻しました');
+}
+async function deleteRoom() {
+  const g = groups().find(x => x.key === state.roomEditing); if (!g) return;
+  const its = g.items;
+  const nPhoto = its.reduce((s, it) => s + (it.frames || []).reduce((a, f) => a + (f.photos || 0), 0), 0);
+  if (g.isNew) {
+    if (!confirm(`新しい部屋「${g.name}」を取りやめます。中の新しい項目 ${its.length} 個と撮った写真も消えます。`)) return;
+    for (const it of its) {
+      for (const f of [0, 1]) if (state.actions.has(akey(it.id, f))) await clearAction(it, f);
+      await idb.del('edits', `${state.book}|${it.id}`); state.newItems.delete(it.id);
+      await idb.del('memos', `${state.book}|${it.id}`); state.memos.delete(it.id);
+    }
+    state.rooms.added = state.rooms.added.filter(r => r.key !== g.key);
+    delete state.order[g.key];
+    for (const sh of Object.keys(state.rooms.order)) state.rooms.order[sh] = state.rooms.order[sh].filter(k => k !== g.key);
+    await saveRooms(); await saveOrder(g.key, []);
+    closeRoom(); render(); toast('新しい部屋を取りやめました');
+    return;
+  }
+  const nNew = its.filter(i => i.isNew).length;
+  if (!confirm(`部屋「${g.name}」の ${its.length} 項目を、写真${nPhoto}枚と丸・矢印の印ごと削除します。\n` +
+    (nNew ? `この部屋に追加した新しい項目 ${nNew} 個も取りやめます。\n` : '') +
+    'Excelではこの部屋のページがなくなり、検査表のシートも作られなくなります。\n（反映するまでは「取り消す」で元に戻せます）')) return;
+  for (const it of its) {
+    for (const f of [0, 1]) if (state.actions.has(akey(it.id, f))) await clearAction(it, f);
+    if (it.isNew) { await idb.del('edits', `${state.book}|${it.id}`); state.newItems.delete(it.id); }
+  }
+  state.rooms.deleted[g.key] = true;
+  delete state.rooms.edits[g.key];
+  await saveRooms();
+  closeRoom(); render();
+  toast(`部屋「${g.name}」を削除する予定にしました`);
+}
+async function undeleteRoom() {
+  const g = groups().find(x => x.key === state.roomEditing); if (!g) return;
+  delete state.rooms.deleted[g.key];
+  await saveRooms(); closeRoom(); render();
+  toast('部屋の削除を取り消しました');
 }
 
 // ドラッグで並べ替え (指・マウス共通)
@@ -358,7 +602,7 @@ function startDrag(e, li) {
     window.removeEventListener('pointerup', onUp);
     window.removeEventListener('pointercancel', onUp);
     li.classList.remove('dragging');
-    await saveOrderFromDom(); render();
+    await saveFromDom(ul); render();
   };
   window.addEventListener('pointermove', onMove, { passive: false });
   window.addEventListener('pointerup', onUp);
@@ -369,7 +613,7 @@ async function moveStep(li, dir) {
   const ul = li.parentElement;
   if (dir < 0 && li.previousElementSibling) ul.insertBefore(li, li.previousElementSibling);
   if (dir > 0 && li.nextElementSibling) ul.insertBefore(li.nextElementSibling, li);
-  await saveOrderFromDom(); render();
+  await saveFromDom(ul); render();
   const again = document.querySelector(`.ro-item[data-id="${CSS.escape(li.dataset.id)}"]`);
   again?.scrollIntoView({ block: 'nearest' });
   again?.classList.add('flash');
@@ -378,7 +622,7 @@ async function moveStep(li, dir) {
 function openAdd() {
   const g = groups().find(x => x.key === state.reorder); if (!g) return;
   const its = g.items.filter(i => !isDeleted(i));
-  $('addTitle').textContent = `${g.room} に新しい項目を追加`;
+  $('addTitle').textContent = `${g.name} に新しい項目を追加`;
   $('addName').value = ''; $('addSpot').value = '';
   $('addPos').innerHTML = `<option value="0">一番上</option>` +
     its.map((it, i) => `<option value="${i + 1}">${labelNo(it)} ${esc(curName(it))}（${esc(curSpot(it) || '－')}）の後ろ</option>`).join('');
@@ -575,7 +819,9 @@ async function importList(file) {
     // 前回書き出した後に作られた撮影リスト = Excelへ反映済みのはず。前回の指示が残っていれば消すか確認する
     if (prev && prev.list.exportedAt !== list.exportedAt) {
       const m = await getMeta(list.book);
-      const nOld = (await idb.byBook('actions', list.book)).length + (await idb.byBook('edits', list.book)).length + Object.keys(m.order || {}).length;
+      const r = m.rooms || {};
+      const nOld = (await idb.byBook('actions', list.book)).length + (await idb.byBook('edits', list.book)).length + Object.keys(m.order || {}).length
+        + Object.keys(r.edits || {}).length + Object.keys(r.deleted || {}).length + (r.added || []).length + Object.keys(r.order || {}).length;
       if (nOld > 0 && m.exportedAt > 0) {
         busy(false);
         if (confirm(`「${shortBook(list.book)}」に前回の撮影データ（写真・名称変更・並べ替えなど）が残っています。\n` +
@@ -630,7 +876,7 @@ async function buildExport() {
     }
     actions.push({
       itemId: it.id, isNew: !!it.isNew, sheet: it.sheet, row: it.row, col: it.col, no: it.no,
-      room: it.room, name: it.isNew ? curName(it) : it.name, spot: it.isNew ? curSpot(it) : it.spot,
+      room: roomName(it), name: it.isNew ? curName(it) : it.name, spot: it.isNew ? curSpot(it) : it.spot,
       frame: a.frame, side: SIDE_LABEL[a.frame], action: a.action, file, takenAt: a.takenAt,
     });
   }
@@ -651,11 +897,11 @@ async function buildExport() {
   const layout = [];
   for (const sheet of [...new Set(gs.map(g => g.sheet))]) {
     const sgs = gs.filter(g => g.sheet === sheet);
-    if (!sgs.some(groupChanged)) continue;
+    if (!sheetChanged(gs, sheet)) continue;
     layout.push({
       sheet,
-      rooms: sgs.map(g => ({
-        roomId: g.roomId, room: g.room,
+      rooms: sgs.filter(g => !g.deleted).map(g => ({
+        roomId: g.roomId, room: g.name, isNewRoom: !!g.isNew,
         items: g.items.filter(i => !isDeleted(i)).map(i => ({
           itemId: i.id, isNew: !!i.isNew, row: i.row, col: i.col, no: i.no,
           name: i.name, curName: curName(i), curSpot: curSpot(i),
@@ -663,16 +909,18 @@ async function buildExport() {
       })),
     });
   }
+  // 部屋名の変更 (name は撮影リスト作成時の部屋名。反映時の照合に使う)
+  const roomEdits = gs.filter(g => g.renamed && !g.deleted).map(g => ({ sheet: g.sheet, roomId: g.roomId, name: g.room, newName: g.name }));
   const result = {
     kind: 'photo-results', version: 4,
     book: list.book, listExportedAt: list.exportedAt,
-    exportedAt: new Date().toISOString(), actions, edits, deletes, layout, memos,
+    exportedAt: new Date().toISOString(), actions, edits, deletes, roomEdits, layout, memos,
   };
   files.unshift({ name: '撮影結果.json', data: JSON.stringify(result, null, 2) });
   const zip = await makeZip(files);
   const fname = `撮影結果_${safeName(shortBook(list.book))}_${stamp()}.zip`;
   const nNew = items.filter(i => i.isNew).length;
-  return { zip, fname, count: actions.length + edits.length + deletes.length + nNew + gs.filter(groupReordered).length, memoCount: memos.length };
+  return { zip, fname, count: actions.length + edits.length + deletes.length + nNew + gs.filter(groupReordered).length + roomChangeCount(gs), memoCount: memos.length };
 }
 
 async function markExported() {
@@ -710,11 +958,20 @@ function bind() {
   $('onlyTodo').onchange = () => render();
   $('roomChips').onclick = e => {
     const b = e.target.closest('.chip'); if (!b) return;
-    state.room = b.dataset.room; state.reorder = null; render(); window.scrollTo(0, 0);
+    state.room = b.dataset.room; state.reorder = null; state.roomReorder = null; render(); window.scrollTo(0, 0);
   };
   $('list').onclick = async e => {
     const t = e.target;
     const rb = t.closest('.reorder-btn'); if (rb) { state.reorder = rb.dataset.key; render(); window.scrollTo(0, 0); return; }
+    const rsb = t.closest('.rooms-btn'); if (rsb) { state.roomReorder = rsb.dataset.sheet; render(); window.scrollTo(0, 0); return; }
+    const rmb = t.closest('.room-btn'); if (rmb) { openRoom(rmb.dataset.key); return; }
+    if (t.closest('#rsDone')) { state.roomReorder = null; render(); return; }
+    if (t.closest('#rsAdd')) { openRoomAdd(); return; }
+    if (t.closest('#rsReset')) {
+      if (!confirm('部屋の順番を元に戻します（新しい部屋は一番下に移ります）。')) return;
+      delete state.rooms.order[$('rsList').dataset.sheet];
+      await saveRooms(); render(); return;
+    }
     if (t.closest('#roDone')) { state.reorder = null; render(); return; }
     if (t.closest('#roAdd')) { openAdd(); return; }
     if (t.closest('#roReset')) {
@@ -741,6 +998,20 @@ function bind() {
   $('editClose').onclick = closeEdit;
   $('editDlg').onclick = e => { if (e.target.id === 'editDlg') closeEdit(); };
   $('addSave').onclick = saveAdd;
+  $('roomSave').onclick = saveRoomName;
+  $('roomReset').onclick = resetRoomName;
+  $('roomDelete').onclick = deleteRoom;
+  $('roomUndelete').onclick = undeleteRoom;
+  $('roomClose').onclick = closeRoom;
+  $('roomDlg').onclick = e => { if (e.target.id === 'roomDlg') closeRoom(); };
+  $('roomName').oninput = () => { $('roomErr').textContent = ''; };
+  $('roomAddSave').onclick = saveRoomAdd;
+  $('roomAddClose').onclick = closeRoomAdd;
+  $('roomAddDlg').onclick = e => {
+    if (e.target.id === 'roomAddDlg') { closeRoomAdd(); return; }
+    const pk = e.target.closest('.pick'); if (pk) { $('roomAddName').value = pk.dataset.name; $('roomAddErr').textContent = ''; }
+  };
+  $('roomAddName').oninput = () => { $('roomAddErr').textContent = ''; };
   $('addClose').onclick = closeAdd;
   $('addDlg').onclick = e => { if (e.target.id === 'addDlg') closeAdd(); };
   $('list').addEventListener('change', async e => {

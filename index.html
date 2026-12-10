@@ -101,6 +101,47 @@
   </div>
 </div>
 
+<!-- 部屋名の変更・部屋の削除 -->
+<div id="roomDlg" class="sheet hidden" role="dialog" aria-modal="true">
+  <div class="sheet-body">
+    <div class="sheet-title" id="roomTitle"></div>
+    <div id="roomFields">
+      <label class="fld">部屋名（8文字以下）
+        <input id="roomName" type="text" autocomplete="off" maxlength="20">
+        <span class="was">元：<span id="roomOld"></span></span>
+      </label>
+      <p class="err" id="roomErr"></p>
+    </div>
+    <div class="sheet-actions">
+      <button id="roomSave" class="primary big">部屋名を保存</button>
+      <button id="roomReset" class="big">↩ 元の部屋名に戻す</button>
+      <button id="roomDelete" class="danger big">🗑 この部屋を項目・写真ごと削除</button>
+      <button id="roomUndelete" class="primary big">↩ 部屋の削除を取り消す</button>
+      <button id="roomClose" class="ghost big">閉じる</button>
+    </div>
+  </div>
+</div>
+
+<!-- 新しい部屋の追加 -->
+<div id="roomAddDlg" class="sheet hidden" role="dialog" aria-modal="true">
+  <div class="sheet-body">
+    <div class="sheet-title">新しい部屋を追加</div>
+    <div id="roomAddReg" class="picks"></div>
+    <label class="fld">部屋名（8文字以下）
+      <input id="roomAddName" type="text" autocomplete="off" maxlength="20" placeholder="例：製造室G">
+    </label>
+    <p class="err" id="roomAddErr"></p>
+    <p class="small" id="roomAddInfo"></p>
+    <label class="fld">入れる場所
+      <select id="roomAddPos"></select>
+    </label>
+    <div class="sheet-actions">
+      <button id="roomAddSave" class="primary big">追加する</button>
+      <button id="roomAddClose" class="ghost big">やめる</button>
+    </div>
+  </div>
+</div>
+
 <!-- メニュー -->
 <div id="menu" class="sheet hidden" role="dialog" aria-modal="true">
   <div class="sheet-body">
