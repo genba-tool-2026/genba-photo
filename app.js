@@ -816,19 +816,31 @@ async function importList(file) {
     const list = JSON.parse(await file.text());
     if (list.kind !== 'photo-list' || !list.book || !Array.isArray(list.sheets)) throw new Error('撮影リストのファイルではありません');
     const prev = state.lists.find(l => l.book === list.book);
-    // 前回書き出した後に作られた撮影リスト = Excelへ反映済みのはず。前回の指示が残っていれば消すか確認する
+    let cleared = false;
+    // 違う撮影リスト (作り直したもの) を読み込むとき、前回の撮影データが残っていればどうするか決める
     if (prev && prev.list.exportedAt !== list.exportedAt) {
       const m = await getMeta(list.book);
       const r = m.rooms || {};
       const nOld = (await idb.byBook('actions', list.book)).length + (await idb.byBook('edits', list.book)).length + Object.keys(m.order || {}).length
-        + Object.keys(r.edits || {}).length + Object.keys(r.deleted || {}).length + (r.added || []).length + Object.keys(r.order || {}).length;
+        + Object.keys(r.edits || {}).length + Object.keys(r.deleted || {}).length + (r.added || []).length + Object.keys(r.order || {}).length
+        + (await idb.byBook('memos', list.book)).length;
       if (nOld > 0 && m.exportedAt > 0) {
-        busy(false);
-        if (confirm(`「${shortBook(list.book)}」に前回の撮影データ（写真・名称変更・並べ替えなど）が残っています。\n` +
-          'Excelへの反映が済んでいれば、消してから新しいリストで始めるのがおすすめです。\n\n前回の撮影データを消しますか？')) {
-          await clearBookData(list.book);
+        const listMadeAt = Date.parse(list.exportedAt) || 0;              // パソコンで撮影リストを作った時刻
+        const allExported = m.changedAt <= m.exportedAt;                    // 書き出した後に何も変えていない
+        if (allExported && listMadeAt > m.exportedAt) {
+          // 書き出し済み、かつ その後に作られたリスト = Excelへ反映済み → 確認せずに前回分を消す
+          await clearBookData(list.book); cleared = true;
+        } else {
+          busy(false);
+          const msg = !allExported
+            ? `「${shortBook(list.book)}」に、まだ書き出していない写真・指示があります！\n` +
+              '消すと元に戻せません。先に「書き出し」をしてExcelへ反映するのがおすすめです。\n\n' +
+              'それでも前回の撮影データを消しますか？\n（「キャンセル」なら残したまま新しいリストを読み込みます）'
+            : `「${shortBook(list.book)}」に前回の撮影データ（写真・名称変更・並べ替えなど）が残っています。\n` +
+              'この撮影リストは前回の書き出しより前に作られたものです。Excelへの反映が済んでいれば、消してから始めるのがおすすめです。\n\n前回の撮影データを消しますか？';
+          if (confirm(msg)) { await clearBookData(list.book); cleared = true; }
+          busy(true, '撮影リストを読み込み中…');
         }
-        busy(true, '撮影リストを読み込み中…');
       }
     }
     await idb.put('lists', { book: list.book, list, importedAt: new Date().toISOString() });
@@ -841,7 +853,8 @@ async function importList(file) {
     localStorage.setItem('currentBook', list.book);
     if (navigator.storage?.persist) { try { await navigator.storage.persist(); } catch { } }
     await loadAll();
-    toast(prev ? '撮影リストを更新しました' : '撮影リストを読み込みました');
+    toast(cleared ? '撮影リストを更新しました（前回の撮影データは書き出し済みなので消しました）'
+      : prev ? '撮影リストを更新しました' : '撮影リストを読み込みました', cleared ? 4000 : undefined);
   } catch (e) {
     alert('読み込めませんでした：' + e.message);
   } finally { busy(false); }
