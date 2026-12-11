@@ -49,10 +49,29 @@
     <div class="sheet-actions">
       <button id="actCamera" class="primary big">📷 カメラで撮影</button>
       <button id="actGallery" class="big">🖼 撮った写真から選ぶ</button>
+      <button id="actMarks" class="big">⭕ 赤丸を直す</button>
       <button id="actDelete" class="danger big">🗑 この写真を削除する</button>
       <button id="actUndo" class="big">↩ 指示を取り消す（前回のまま）</button>
       <button id="actEdit" class="big">✏ 機械名称・採取箇所を変更</button>
       <button id="actClose" class="ghost big">閉じる</button>
+    </div>
+  </div>
+</div>
+
+<!-- 赤丸を直す -->
+<div id="markDlg" class="sheet hidden" role="dialog" aria-modal="true">
+  <div class="sheet-body mk-body">
+    <div class="sheet-title" id="mkTitle"></div>
+    <p class="small" id="mkHelp">赤丸を指で動かします。赤丸をタップして選ぶと、角の●で大きさを変えられます。</p>
+    <div id="mkStage" class="mk-stage"></div>
+    <div class="mk-tools">
+      <button id="mkAdd" class="primary">＋ 赤丸</button>
+      <button id="mkDel" class="danger" disabled>🗑 選んだ赤丸を消す</button>
+    </div>
+    <div class="sheet-actions">
+      <button id="mkSave" class="primary big">保存する</button>
+      <button id="mkReset" class="big">↩ 前回の赤丸に戻す</button>
+      <button id="mkClose" class="ghost big">やめる</button>
     </div>
   </div>
 </div>

@@ -73,6 +73,7 @@ const state = {
   edits: new Map(),     // itemId -> {name, spot, deleted}  (既存項目の変更・削除)
   newItems: new Map(),  // itemId -> 新しい項目
   order: {},            // groupKey -> [itemId...]  (部屋ごとの並び)
+  marks: {},            // "itemId|枠" -> [赤丸...]  (スマホで直した赤丸)
   rooms: emptyRooms(),  // 部屋の変更 {edits:{key:新しい名前}, deleted:{key:true}, added:[{key,sheet,id,name}], order:{sheet:[key...]}}
   roomReorder: null,    // 部屋の並べ替え中のシート名
   roomEditing: null,    // 部屋ダイアログの対象 groupKey
@@ -178,6 +179,11 @@ function groupReordered(g) {
 // ---------------- meta (書き出し状態・並び順) ----------------
 async function getMeta(book) { return (await idb.get('meta', book)) || { key: book, changedAt: 0, exportedAt: 0 }; }
 async function touch(book) { const m = await getMeta(book); m.changedAt = Date.now(); await idb.put('meta', m); }
+async function saveMarks() {
+  const m = await getMeta(state.book);
+  m.marks = state.marks; m.changedAt = Date.now();
+  await idb.put('meta', m);
+}
 async function saveRooms() {
   const m = await getMeta(state.book);
   m.rooms = state.rooms; m.changedAt = Date.now();
@@ -202,7 +208,7 @@ async function loadAll() {
 async function loadBook() {
   for (const u of state.urls.values()) URL.revokeObjectURL(u);
   state.actions.clear(); state.urls.clear(); state.memos.clear(); state.edits.clear(); state.newItems.clear();
-  state.order = {}; state.reorder = null; state.rooms = emptyRooms(); state.roomReorder = null;
+  state.order = {}; state.marks = {}; state.reorder = null; state.rooms = emptyRooms(); state.roomReorder = null;
   if (state.book) {
     localStorage.setItem('currentBook', state.book);
     for (const a of await idb.byBook('actions', state.book)) {
@@ -216,6 +222,7 @@ async function loadBook() {
     }
     const meta = await getMeta(state.book);
     state.order = meta.order || {};
+    state.marks = meta.marks || {};
     state.rooms = { ...emptyRooms(), ...(meta.rooms || {}) };
   }
   state.room = '';
@@ -234,7 +241,7 @@ function shortBook(name) {
   return name.replace(/\.(xls|xlsm|xlsx)$/i, '').replace(/^[■●◆◎○]?新?REC10_?/, '').replace(/作業場検査チェック表_?/, ' ');
 }
 
-function itemDone(it) { return it.isNew || isDeleted(it) || [0, 1].some(f => state.actions.has(akey(it.id, f))) || state.edits.has(it.id); }
+function itemDone(it) { return it.isNew || isDeleted(it) || [0, 1].some(f => state.actions.has(akey(it.id, f)) || marksEdited(it, f)) || state.edits.has(it.id); }
 // 変更後の名称・採取箇所 (変更がなければ元のまま)
 function curName(it) { return state.edits.get(it.id)?.name ?? it.name; }
 function curSpot(it) { return state.edits.get(it.id)?.spot ?? it.spot; }
@@ -242,7 +249,7 @@ function curSpot(it) { return state.edits.get(it.id)?.spot ?? it.spot; }
 function isDeleted(it) { return !!state.edits.get(it.id)?.deleted || !!state.rooms.deleted[groupKey(it)]; }
 
 function countChanges(gs) {
-  return state.actions.size + state.edits.size + state.newItems.size + gs.filter(groupReordered).length + roomChangeCount(gs);
+  return state.actions.size + state.edits.size + state.newItems.size + gs.filter(groupReordered).length + roomChangeCount(gs) + Object.keys(state.marks).filter(k => findItem(k.slice(0, k.lastIndexOf('|')))).length;
 }
 
 async function render() {
@@ -316,56 +323,85 @@ async function render() {
 
 // ---- 写真の上の印 (赤丸など) ----
 // fr.box = [枠の幅, 高さ] (pt)、fr.marks = [{k:'oval'|'rect'|'line'|'text', x, y, w, h, rot, c, lw, fill, fa, t, fs, ...}] (枠の左上からの pt)
+// 赤丸 (oval) はスマホで直せる。直した赤丸は state.marks["itemId|枠"] に入る (それ以外の印は元のまま)
 const PHOTO_MARGIN = 3;   // Excelに入れるときの枠との余白 (pt)。apply-results.ps1 の $MARGIN と同じ
-function marksSvg(fr) {
-  if (!fr?.box || !fr.marks?.length) return '';
-  const [W, H] = fr.box;
-  const n = v => Math.round(v * 10) / 10;
-  const body = fr.marks.map(m => {
-    const cx = m.x + m.w / 2, cy = m.y + m.h / 2;
-    const tr = m.rot ? ` transform="rotate(${n(m.rot)} ${n(cx)} ${n(cy)})"` : '';
-    const stroke = m.c ? `stroke="${m.c}" stroke-width="${n(Math.max(m.lw || 1, 1))}"` : 'stroke="none"';
-    const fill = m.fill ? `fill="${m.fill}" fill-opacity="${m.fa ?? 1}"` : 'fill="none"';
-    if (m.k === 'oval') return `<ellipse cx="${n(cx)}" cy="${n(cy)}" rx="${n(m.w / 2)}" ry="${n(m.h / 2)}" ${fill} ${stroke}${tr}/>`;
-    if (m.k === 'rect') return `<rect x="${n(m.x)}" y="${n(m.y)}" width="${n(m.w)}" height="${n(m.h)}" ${fill} ${stroke}${tr}/>`;
-    if (m.k === 'line') {
-      let [x1, y1, x2, y2] = [m.x, m.y, m.x + m.w, m.y + m.h];
-      if (m.fh) [x1, x2] = [x2, x1];
-      if (m.fv) [y1, y2] = [y2, y1];
-      const mk = (m.ae ? ' marker-end="url(#ah)"' : '') + (m.ab ? ' marker-start="url(#ah)"' : '');
-      return `<line x1="${n(x1)}" y1="${n(y1)}" x2="${n(x2)}" y2="${n(y2)}" ${stroke} style="color:${m.c}"${mk}${tr}/>`;
-    }
-    if (m.k === 'text') return `<text x="${n(m.x)}" y="${n(m.y + (m.fs || 10))}" font-size="${n(m.fs || 10)}" fill="${m.c || '#000'}"${tr}>${esc(m.t || '')}</text>`;
-    return '';
-  }).join('');
-  return `<svg class="mk" viewBox="0 0 ${W} ${H}" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="context-stroke"/></marker></defs>${body}</svg>`;
+const DEFAULT_MARK = { c: '#ff0000', lw: 2.25 };
+function frameBox(it, f) {
+  const fr = it.frames?.[f];
+  if (fr?.box) return fr.box;
+  // 新しい項目など: 同じシートのほかの枠の大きさを借りる
+  const other = allItems().find(i => i.sheet === it.sheet && i.frames?.some(x => x.box));
+  return other ? other.frames.find(x => x.box).box : [180, 162];
 }
-// 新しく撮った写真を、Excelに入る形 (枠に合わせて縮小・中央、余白3pt) で表示し、前の印を重ねる
-function newPhotoHtml(fr, src) {
-  if (!fr?.box) return `<img src="${src}" alt="">`;
-  const [W, H] = fr.box;
+function marksEdited(it, f) { return !!state.marks[akey(it.id, f)]; }
+function frameMarks(it, f) {
+  const base = it.frames?.[f]?.marks || [];
+  const ed = state.marks[akey(it.id, f)];
+  return ed ? base.filter(m => m.k !== 'oval').concat(ed) : base;
+}
+function markShape(m, n, extra = '') {
+  const cx = m.x + m.w / 2, cy = m.y + m.h / 2;
+  const tr = m.rot ? ` transform="rotate(${n(m.rot)} ${n(cx)} ${n(cy)})"` : '';
+  const stroke = m.c ? `stroke="${m.c}" stroke-width="${n(Math.max(m.lw || 1, 1))}"` : 'stroke="none"';
+  const fill = m.fill ? `fill="${m.fill}" fill-opacity="${m.fa ?? 1}"` : 'fill="none"';
+  if (m.k === 'oval') return `<ellipse cx="${n(cx)}" cy="${n(cy)}" rx="${n(m.w / 2)}" ry="${n(m.h / 2)}" ${fill} ${stroke}${tr}${extra}/>`;
+  if (m.k === 'rect') return `<rect x="${n(m.x)}" y="${n(m.y)}" width="${n(m.w)}" height="${n(m.h)}" ${fill} ${stroke}${tr}/>`;
+  if (m.k === 'line') {
+    let [x1, y1, x2, y2] = [m.x, m.y, m.x + m.w, m.y + m.h];
+    if (m.fh) [x1, x2] = [x2, x1];
+    if (m.fv) [y1, y2] = [y2, y1];
+    const mk = (m.ae ? ' marker-end="url(#ah)"' : '') + (m.ab ? ' marker-start="url(#ah)"' : '');
+    return `<line x1="${n(x1)}" y1="${n(y1)}" x2="${n(x2)}" y2="${n(y2)}" ${stroke}${mk}${tr}/>`;
+  }
+  if (m.k === 'text') return `<text x="${n(m.x)}" y="${n(m.y + (m.fs || 10))}" font-size="${n(m.fs || 10)}" fill="${m.c || '#000'}"${tr}>${esc(m.t || '')}</text>`;
+  return '';
+}
+const r1 = v => Math.round(v * 10) / 10;
+function marksSvg(box, marks) {
+  if (!box || !marks?.length) return '';
+  const [W, H] = box;
+  return `<svg class="mk" viewBox="0 0 ${W} ${H}" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="#f00"/></marker></defs>${marks.map(m => markShape(m, r1)).join('')}</svg>`;
+}
+// 新しく撮った写真を、Excelに入る形 (枠に合わせて縮小・中央、余白3pt) で表示する
+function newPhotoInner(box, src) {
+  const [W, H] = box;
   const ix = (PHOTO_MARGIN / W * 100).toFixed(2), iy = (PHOTO_MARGIN / H * 100).toFixed(2);
-  return `<span class="newph" style="inset:${iy}% ${ix}%"><img src="${src}" alt=""></span>${marksSvg(fr)}`;
+  return `<span class="newph" style="inset:${iy}% ${ix}%"><img src="${src}" alt=""></span>`;
 }
-function boxStyle(fr) { return fr?.box ? ` style="aspect-ratio:${fr.box[0]} / ${fr.box[1]}"` : ''; }
+// 枠の中身 (写真 + 印)。今回の写真があればそれ、なければ前回の写真
+function frameVisual(it, f, which = 'auto') {
+  const fr = it.frames?.[f] || {};
+  const a = state.actions.get(akey(it.id, f));
+  const hasBox = !!fr.box || it.isNew;
+  const box = frameBox(it, f);
+  const useNew = which === 'new' || (which === 'auto' && a?.blob);
+  let photo = '';
+  if (useNew && a?.blob) photo = hasBox ? newPhotoInner(box, state.urls.get(akey(it.id, f))) : `<img src="${state.urls.get(akey(it.id, f))}" alt="">`;
+  else if (!useNew && fr.thumb) photo = `<img src="${fr.thumb}" alt="">`;
+  const marks = hasBox && !(a?.action === 'delete' && which !== 'prev') ? marksSvg(box, useNew || which === 'auto' ? frameMarks(it, f) : (fr.marks || [])) : '';
+  return { photo, marks, hasBox, box };
+}
+function boxStyleOf(it, f) { const fr = it.frames?.[f]; return (fr?.box || it.isNew) ? ` style="aspect-ratio:${frameBox(it, f).join(' / ')}"` : ''; }
 
 function frameHtml(it, f) {
   const k = akey(it.id, f);
   const a = state.actions.get(k);
   const fr = it.frames[f] || { photos: 0 };
-  let cls = 'prev', img = '', badge = '';
+  const v = frameVisual(it, f);
+  let cls = 'prev' + (v.hasBox ? ' boxed' : ''), img = '', badge = '';
   if (a && (a.action === 'replace' || a.action === 'add')) {
-    cls = a.action + (fr.box ? ' boxed' : ''); img = newPhotoHtml(fr, state.urls.get(k));
-    badge = `<span class="badge">${a.action === 'replace' ? '入替' : '追加'}</span>`;
+    cls += ' ' + a.action; img = v.photo + v.marks;
+    badge = `<span class="badge">${a.action === 'replace' ? '入替' : '追加'}${marksEdited(it, f) ? '・赤丸' : ''}</span>`;
   } else if (a && a.action === 'delete') {
     cls = 'delete'; img = fr.thumb ? `<img src="${fr.thumb}" alt="">` : '';
     badge = '<span class="badge">削除</span>';
-  } else if (fr.thumb) {
-    img = `<img src="${fr.thumb}" alt="" loading="lazy">`;
+  } else if (fr.thumb || v.marks) {
+    img = v.photo + v.marks;
+    if (marksEdited(it, f)) { cls += ' marked'; badge = '<span class="badge">赤丸</span>'; }
   } else {
     img = '<span class="ph">＋ 写真なし</span>';
   }
-  return `<button class="frame ${cls}"${boxStyle(fr)} data-item="${esc(it.id)}" data-frame="${f}">${img}<span class="side">${SIDE_LABEL[f]}</span>${badge}</button>`;
+  return `<button class="frame ${cls}"${boxStyleOf(it, f)} data-item="${esc(it.id)}" data-frame="${f}">${img}<span class="side">${SIDE_LABEL[f]}</span>${badge}</button>`;
 }
 
 function itemHtml(it) {
@@ -606,6 +642,129 @@ async function undeleteRoom() {
   toast('部屋の削除を取り消しました');
 }
 
+// ---------------- 赤丸を直す ----------------
+// 編集中: state.mk = { it, f, box, list:[赤丸], sel: 番号 | -1 }
+function openMarks() {
+  const sh = state.sheet; if (!sh) return;
+  const it = sh.item, f = sh.frame;
+  const fr = it.frames?.[f] || {};
+  const cur = state.marks[akey(it.id, f)] || (fr.marks || []).filter(m => m.k === 'oval');
+  state.mk = { it, f, box: frameBox(it, f), list: cur.map(m => ({ ...m, k: 'oval' })), sel: -1 };
+  $('mkTitle').textContent = `${labelNo(it)} ${curName(it) || ''}・${SIDE_LABEL[f]}の写真の赤丸`;
+  $('mkReset').classList.toggle('hidden', !state.marks[akey(it.id, f)]);
+  const v = frameVisual(it, f, state.actions.get(akey(it.id, f))?.blob ? 'new' : 'prev');
+  const st = $('mkStage');
+  st.style.aspectRatio = state.mk.box.join(' / ');
+  st.innerHTML = v.photo + '<svg id="mkSvg" class="mk mk-edit"></svg>';
+  $('mkSvg').setAttribute('viewBox', `0 0 ${state.mk.box[0]} ${state.mk.box[1]}`);
+  drawMarks();
+  $('markDlg').classList.remove('hidden');
+}
+function closeMarks() { $('markDlg').classList.add('hidden'); state.mk = null; }
+function drawMarks() {
+  const mk = state.mk; if (!mk) return;
+  const svg = $('mkSvg');
+  const others = (mk.it.frames?.[mk.f]?.marks || []).filter(m => m.k !== 'oval');
+  const px = mk.box[0] / Math.max(1, svg.clientWidth || 300);     // 画面1px = 何pt か
+  let h = others.map(m => markShape(m, r1)).join('');
+  mk.list.forEach((m, i) => {
+    h += markShape(m, r1, ` data-i="${i}" class="mk-o${i === mk.sel ? ' sel' : ''}"`);
+    // 指でつかみやすいよう、透明の太い線も重ねる
+    const cx = m.x + m.w / 2, cy = m.y + m.h / 2;
+    const tr = m.rot ? ` transform="rotate(${r1(m.rot)} ${r1(cx)} ${r1(cy)})"` : '';
+    h += `<ellipse cx="${r1(cx)}" cy="${r1(cy)}" rx="${r1(m.w / 2)}" ry="${r1(m.h / 2)}" fill="transparent" stroke="transparent" stroke-width="${r1(18 * px)}" data-i="${i}" class="mk-hit"${tr}/>`;
+  });
+  const m = mk.list[mk.sel];
+  if (m) {
+    const cx = m.x + m.w / 2, cy = m.y + m.h / 2;
+    const tr = m.rot ? ` transform="rotate(${r1(m.rot)} ${r1(cx)} ${r1(cy)})"` : '';
+    h += `<g${tr}><rect x="${r1(m.x)}" y="${r1(m.y)}" width="${r1(m.w)}" height="${r1(m.h)}" fill="none" stroke="#06f" stroke-width="${r1(1.2 * px)}" stroke-dasharray="${r1(4 * px)} ${r1(3 * px)}"/>`;
+    for (const [hx, hy] of [[m.x, m.y], [m.x + m.w, m.y], [m.x, m.y + m.h], [m.x + m.w, m.y + m.h]]) {
+      h += `<circle cx="${r1(hx)}" cy="${r1(hy)}" r="${r1(9 * px)}" fill="#06f" stroke="#fff" stroke-width="${r1(2 * px)}" class="mk-h"/>`;
+    }
+    h += '</g>';
+  }
+  svg.innerHTML = h;
+  $('mkDel').disabled = !m;
+}
+// 画面上の位置 → 枠の中の pt
+function svgPoint(e) {
+  const svg = $('mkSvg'); const p = svg.createSVGPoint(); p.x = e.clientX; p.y = e.clientY;
+  return p.matrixTransform(svg.getScreenCTM().inverse());
+}
+// 点 (px,py) を、中心 (cx,cy) のまわりに -rot 度まわした位置 (赤丸自身の向きでの座標)
+function unrotate(px, py, cx, cy, rot) {
+  const t = -(rot || 0) * Math.PI / 180, dx = px - cx, dy = py - cy;
+  return [dx * Math.cos(t) - dy * Math.sin(t), dx * Math.sin(t) + dy * Math.cos(t)];
+}
+function startMarkDrag(e) {
+  const mk = state.mk; if (!mk) return;
+  const t = e.target;
+  const isHandle = t.classList.contains('mk-h');
+  const idx = isHandle ? mk.sel : (t.dataset.i !== undefined ? +t.dataset.i : -1);
+  if (idx < 0) { mk.sel = -1; drawMarks(); return; }
+  e.preventDefault();
+  mk.sel = idx; const m = mk.list[idx];
+  const p0 = svgPoint(e); const start = { ...m };
+  const pid = e.pointerId;
+  const move = ev => {
+    if (ev.pointerId !== pid) return;
+    ev.preventDefault();
+    const p = svgPoint(ev);
+    const [W, H] = mk.box;
+    if (isHandle) {
+      // 中心はそのまま、つまんだ角までの距離で幅・高さを決める (赤丸の向きに沿って)
+      const cx = start.x + start.w / 2, cy = start.y + start.h / 2;
+      const [lx, ly] = unrotate(p.x, p.y, cx, cy, start.rot);
+      const w = Math.max(6, Math.abs(lx) * 2), h = Math.max(6, Math.abs(ly) * 2);
+      m.w = w; m.h = h; m.x = cx - w / 2; m.y = cy - h / 2;
+    } else {
+      m.x = Math.min(W - m.w / 2, Math.max(-m.w / 2, start.x + p.x - p0.x));
+      m.y = Math.min(H - m.h / 2, Math.max(-m.h / 2, start.y + p.y - p0.y));
+    }
+    drawMarks();
+  };
+  const up = ev => {
+    if (ev.pointerId !== pid) return;
+    window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); window.removeEventListener('pointercancel', up);
+  };
+  window.addEventListener('pointermove', move, { passive: false });
+  window.addEventListener('pointerup', up); window.addEventListener('pointercancel', up);
+  drawMarks();
+}
+function addMark() {
+  const mk = state.mk; if (!mk) return;
+  const [W, H] = mk.box;
+  const base = mk.list[0] || (mk.it.frames?.[mk.f]?.marks || []).find(m => m.k === 'oval') || DEFAULT_MARK;
+  const w = Math.round(W * 0.25), h = Math.round(H * 0.2);
+  mk.list.push({ k: 'oval', x: (W - w) / 2, y: (H - h) / 2, w, h, rot: 0, c: base.c || DEFAULT_MARK.c, lw: base.lw || DEFAULT_MARK.lw });
+  mk.sel = mk.list.length - 1; drawMarks();
+}
+function delMark() {
+  const mk = state.mk; if (!mk || mk.sel < 0) return;
+  mk.list.splice(mk.sel, 1); mk.sel = -1; drawMarks();
+}
+async function saveMarksEdit() {
+  const mk = state.mk; if (!mk) return;
+  const k = akey(mk.it.id, mk.f);
+  const orig = (mk.it.frames?.[mk.f]?.marks || []).filter(m => m.k === 'oval');
+  const pick = l => JSON.stringify(l.map(m => [r1(m.x), r1(m.y), r1(m.w), r1(m.h), r1(m.rot || 0)]));
+  if (pick(mk.list) === pick(orig)) delete state.marks[k];      // 元と同じなら変更なし
+  else state.marks[k] = mk.list.map(({ sel, ...m }) => ({ ...m, k: 'oval' }));
+  await saveMarks();
+  const it = mk.it, f = mk.f;
+  closeMarks(); render(); openSheet(it.id, f);
+  toast(state.marks[k] ? '赤丸の変更を保存しました' : '赤丸は前回のままです');
+}
+async function resetMarks() {
+  const mk = state.mk; if (!mk) return;
+  delete state.marks[akey(mk.it.id, mk.f)];
+  await saveMarks();
+  const it = mk.it, f = mk.f;
+  closeMarks(); render(); openSheet(it.id, f);
+  toast('赤丸を前回のままに戻しました');
+}
+
 // ドラッグで並べ替え (指・マウス共通)
 function startDrag(e, li) {
   e.preventDefault();
@@ -689,14 +848,18 @@ function openSheet(itemId, frame) {
   const fr = it.frames[frame] || { photos: 0 };
   const a = state.actions.get(akey(it.id, frame));
   $('sheetTitle').textContent = `${labelNo(it)} ${curName(it) || ''}（${curSpot(it) || '－'}）・${SIDE_LABEL[frame]}の写真`;
+  const hasBox = !!fr.box || it.isNew;
   for (const id of ['prevBox', 'newBox']) {
-    $(id).style.aspectRatio = fr.box ? `${fr.box[0]} / ${fr.box[1]}` : '';
-    $(id).classList.toggle('boxed', !!fr.box);
+    $(id).style.aspectRatio = hasBox ? frameBox(it, frame).join(' / ') : '';
+    $(id).classList.toggle('boxed', hasBox);
   }
-  $('prevBox').innerHTML = fr.thumb ? `<img src="${fr.thumb}" alt="">` : (fr.marks?.length ? marksSvg(fr) : '写真なし');
-  if (a?.blob) $('newBox').innerHTML = newPhotoHtml(fr, state.urls.get(akey(it.id, frame)));
+  const pv = frameVisual(it, frame, 'prev');
+  $('prevBox').innerHTML = (pv.photo + pv.marks) || '写真なし';
+  if (a?.blob) { const nv = frameVisual(it, frame, 'new'); $('newBox').innerHTML = nv.photo + nv.marks; }
   else if (a?.action === 'delete') $('newBox').textContent = '削除する';
-  else $('newBox').innerHTML = fr.marks?.length ? `${marksSvg(fr)}<span class="mk-note">撮ると、赤丸などの印が<br>ここに重なります</span>` : '（まだありません）';
+  else if (marksEdited(it, frame)) { const nv = frameVisual(it, frame, 'auto'); $('newBox').innerHTML = nv.photo + nv.marks + '<span class="badge-in">赤丸を変更</span>'; }
+  else $('newBox').innerHTML = frameMarks(it, frame).length ? `${marksSvg(frameBox(it, frame), frameMarks(it, frame))}<span class="mk-note">撮ると、赤丸などの印が<br>ここに重なります</span>` : '（まだありません）';
+  $('actMarks').classList.toggle('hidden', !hasBox || a?.action === 'delete' || !(a?.blob || fr.thumb));
   $('actCamera').textContent = fr.photos > 0 ? '📷 撮影して入れ替える' : '📷 撮影して追加する';
   $('actDelete').classList.toggle('hidden', !(fr.photos > 0) || a?.action === 'delete');
   $('actUndo').classList.toggle('hidden', !a);
@@ -862,7 +1025,7 @@ async function importList(file) {
       const r = m.rooms || {};
       const nOld = (await idb.byBook('actions', list.book)).length + (await idb.byBook('edits', list.book)).length + Object.keys(m.order || {}).length
         + Object.keys(r.edits || {}).length + Object.keys(r.deleted || {}).length + (r.added || []).length + Object.keys(r.order || {}).length
-        + (await idb.byBook('memos', list.book)).length;
+        + (await idb.byBook('memos', list.book)).length + Object.keys(m.marks || {}).length;
       if (nOld > 0 && m.exportedAt > 0) {
         const listMadeAt = Date.parse(list.exportedAt) || 0;              // パソコンで撮影リストを作った時刻
         const allExported = m.changedAt <= m.exportedAt;                    // 書き出した後に何も変えていない
@@ -961,18 +1124,31 @@ async function buildExport() {
       })),
     });
   }
+  // 赤丸の変更: その枠の赤丸 (だ円) を全部消して、この一覧のとおりに描き直す。box は位置の基準にした枠の大きさ (pt)
+  const markEdits = [];
+  for (const [k, list] of Object.entries(state.marks)) {
+    const i = k.lastIndexOf('|'); const id = k.slice(0, i), f = +k.slice(i + 1);
+    const it = byId.get(id); if (!it || isDeleted(it)) continue;
+    if (state.actions.get(k)?.action === 'delete') continue;
+    markEdits.push({
+      itemId: it.id, isNew: !!it.isNew, sheet: it.sheet, row: it.row, col: it.col, no: it.no,
+      name: it.isNew ? curName(it) : it.name, spot: it.isNew ? curSpot(it) : it.spot,
+      frame: f, side: SIDE_LABEL[f], box: frameBox(it, f),
+      marks: list.map(m => ({ x: r1(m.x), y: r1(m.y), w: r1(m.w), h: r1(m.h), rot: m.rot || 0, c: m.c || DEFAULT_MARK.c, lw: m.lw || DEFAULT_MARK.lw, fill: m.fill || null, fa: m.fa ?? null })),
+    });
+  }
   // 部屋名の変更 (name は撮影リスト作成時の部屋名。反映時の照合に使う)
   const roomEdits = gs.filter(g => g.renamed && !g.deleted).map(g => ({ sheet: g.sheet, roomId: g.roomId, name: g.room, newName: g.name }));
   const result = {
     kind: 'photo-results', version: 4,
     book: list.book, listExportedAt: list.exportedAt,
-    exportedAt: new Date().toISOString(), actions, edits, deletes, roomEdits, layout, memos,
+    exportedAt: new Date().toISOString(), actions, edits, deletes, roomEdits, markEdits, layout, memos,
   };
   files.unshift({ name: '撮影結果.json', data: JSON.stringify(result, null, 2) });
   const zip = await makeZip(files);
   const fname = `撮影結果_${safeName(shortBook(list.book))}_${stamp()}.zip`;
   const nNew = items.filter(i => i.isNew).length;
-  return { zip, fname, count: actions.length + edits.length + deletes.length + nNew + gs.filter(groupReordered).length + roomChangeCount(gs), memoCount: memos.length };
+  return { zip, fname, count: actions.length + edits.length + deletes.length + nNew + gs.filter(groupReordered).length + roomChangeCount(gs) + markEdits.length, memoCount: memos.length };
 }
 
 async function markExported() {
@@ -1050,6 +1226,13 @@ function bind() {
   $('editClose').onclick = closeEdit;
   $('editDlg').onclick = e => { if (e.target.id === 'editDlg') closeEdit(); };
   $('addSave').onclick = saveAdd;
+  $('actMarks').onclick = openMarks;
+  $('mkAdd').onclick = addMark;
+  $('mkDel').onclick = delMark;
+  $('mkSave').onclick = saveMarksEdit;
+  $('mkReset').onclick = resetMarks;
+  $('mkClose').onclick = closeMarks;
+  $('mkStage').addEventListener('pointerdown', startMarkDrag);
   $('roomSave').onclick = saveRoomName;
   $('roomReset').onclick = resetRoomName;
   $('roomDelete').onclick = deleteRoom;
