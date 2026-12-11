@@ -203,3 +203,12 @@ body.reordering .bottom { display: none; }
 .busy { position: fixed; inset: 0; z-index: 40; background: rgba(255,255,255,.8); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; color: var(--ink); }
 .spinner { width: 40px; height: 40px; border: 4px solid var(--line); border-top-color: var(--brand); border-radius: 50%; animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* 写真の上の印 (赤丸など) を重ねる */
+.frame.boxed, .cmp-img.boxed { background: #fff; }
+.cmp-img { position: relative; }
+.newph { position: absolute; display: block; }
+.frame .newph img, .cmp-img .newph img { width: 100%; height: 100%; object-fit: contain; background: transparent; display: block; }
+.cmp-img.boxed > img { object-fit: cover; background: #fff; }
+svg.mk { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.mk-note { position: relative; font-size: 12px; text-align: center; color: var(--muted); }

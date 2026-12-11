@@ -314,13 +314,48 @@ async function render() {
   $('list').innerHTML = html.join('');
 }
 
+// ---- 写真の上の印 (赤丸など) ----
+// fr.box = [枠の幅, 高さ] (pt)、fr.marks = [{k:'oval'|'rect'|'line'|'text', x, y, w, h, rot, c, lw, fill, fa, t, fs, ...}] (枠の左上からの pt)
+const PHOTO_MARGIN = 3;   // Excelに入れるときの枠との余白 (pt)。apply-results.ps1 の $MARGIN と同じ
+function marksSvg(fr) {
+  if (!fr?.box || !fr.marks?.length) return '';
+  const [W, H] = fr.box;
+  const n = v => Math.round(v * 10) / 10;
+  const body = fr.marks.map(m => {
+    const cx = m.x + m.w / 2, cy = m.y + m.h / 2;
+    const tr = m.rot ? ` transform="rotate(${n(m.rot)} ${n(cx)} ${n(cy)})"` : '';
+    const stroke = m.c ? `stroke="${m.c}" stroke-width="${n(Math.max(m.lw || 1, 1))}"` : 'stroke="none"';
+    const fill = m.fill ? `fill="${m.fill}" fill-opacity="${m.fa ?? 1}"` : 'fill="none"';
+    if (m.k === 'oval') return `<ellipse cx="${n(cx)}" cy="${n(cy)}" rx="${n(m.w / 2)}" ry="${n(m.h / 2)}" ${fill} ${stroke}${tr}/>`;
+    if (m.k === 'rect') return `<rect x="${n(m.x)}" y="${n(m.y)}" width="${n(m.w)}" height="${n(m.h)}" ${fill} ${stroke}${tr}/>`;
+    if (m.k === 'line') {
+      let [x1, y1, x2, y2] = [m.x, m.y, m.x + m.w, m.y + m.h];
+      if (m.fh) [x1, x2] = [x2, x1];
+      if (m.fv) [y1, y2] = [y2, y1];
+      const mk = (m.ae ? ' marker-end="url(#ah)"' : '') + (m.ab ? ' marker-start="url(#ah)"' : '');
+      return `<line x1="${n(x1)}" y1="${n(y1)}" x2="${n(x2)}" y2="${n(y2)}" ${stroke} style="color:${m.c}"${mk}${tr}/>`;
+    }
+    if (m.k === 'text') return `<text x="${n(m.x)}" y="${n(m.y + (m.fs || 10))}" font-size="${n(m.fs || 10)}" fill="${m.c || '#000'}"${tr}>${esc(m.t || '')}</text>`;
+    return '';
+  }).join('');
+  return `<svg class="mk" viewBox="0 0 ${W} ${H}" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="context-stroke"/></marker></defs>${body}</svg>`;
+}
+// 新しく撮った写真を、Excelに入る形 (枠に合わせて縮小・中央、余白3pt) で表示し、前の印を重ねる
+function newPhotoHtml(fr, src) {
+  if (!fr?.box) return `<img src="${src}" alt="">`;
+  const [W, H] = fr.box;
+  const ix = (PHOTO_MARGIN / W * 100).toFixed(2), iy = (PHOTO_MARGIN / H * 100).toFixed(2);
+  return `<span class="newph" style="inset:${iy}% ${ix}%"><img src="${src}" alt=""></span>${marksSvg(fr)}`;
+}
+function boxStyle(fr) { return fr?.box ? ` style="aspect-ratio:${fr.box[0]} / ${fr.box[1]}"` : ''; }
+
 function frameHtml(it, f) {
   const k = akey(it.id, f);
   const a = state.actions.get(k);
   const fr = it.frames[f] || { photos: 0 };
   let cls = 'prev', img = '', badge = '';
   if (a && (a.action === 'replace' || a.action === 'add')) {
-    cls = a.action; img = `<img src="${state.urls.get(k)}" alt="">`;
+    cls = a.action + (fr.box ? ' boxed' : ''); img = newPhotoHtml(fr, state.urls.get(k));
     badge = `<span class="badge">${a.action === 'replace' ? '入替' : '追加'}</span>`;
   } else if (a && a.action === 'delete') {
     cls = 'delete'; img = fr.thumb ? `<img src="${fr.thumb}" alt="">` : '';
@@ -330,7 +365,7 @@ function frameHtml(it, f) {
   } else {
     img = '<span class="ph">＋ 写真なし</span>';
   }
-  return `<button class="frame ${cls}" data-item="${esc(it.id)}" data-frame="${f}">${img}<span class="side">${SIDE_LABEL[f]}</span>${badge}</button>`;
+  return `<button class="frame ${cls}"${boxStyle(fr)} data-item="${esc(it.id)}" data-frame="${f}">${img}<span class="side">${SIDE_LABEL[f]}</span>${badge}</button>`;
 }
 
 function itemHtml(it) {
@@ -654,10 +689,14 @@ function openSheet(itemId, frame) {
   const fr = it.frames[frame] || { photos: 0 };
   const a = state.actions.get(akey(it.id, frame));
   $('sheetTitle').textContent = `${labelNo(it)} ${curName(it) || ''}（${curSpot(it) || '－'}）・${SIDE_LABEL[frame]}の写真`;
-  $('prevBox').innerHTML = fr.thumb ? `<img src="${fr.thumb}" alt="">` : '写真なし';
-  if (a?.blob) $('newBox').innerHTML = `<img src="${state.urls.get(akey(it.id, frame))}" alt="">`;
+  for (const id of ['prevBox', 'newBox']) {
+    $(id).style.aspectRatio = fr.box ? `${fr.box[0]} / ${fr.box[1]}` : '';
+    $(id).classList.toggle('boxed', !!fr.box);
+  }
+  $('prevBox').innerHTML = fr.thumb ? `<img src="${fr.thumb}" alt="">` : (fr.marks?.length ? marksSvg(fr) : '写真なし');
+  if (a?.blob) $('newBox').innerHTML = newPhotoHtml(fr, state.urls.get(akey(it.id, frame)));
   else if (a?.action === 'delete') $('newBox').textContent = '削除する';
-  else $('newBox').textContent = '（まだありません）';
+  else $('newBox').innerHTML = fr.marks?.length ? `${marksSvg(fr)}<span class="mk-note">撮ると、赤丸などの印が<br>ここに重なります</span>` : '（まだありません）';
   $('actCamera').textContent = fr.photos > 0 ? '📷 撮影して入れ替える' : '📷 撮影して追加する';
   $('actDelete').classList.toggle('hidden', !(fr.photos > 0) || a?.action === 'delete');
   $('actUndo').classList.toggle('hidden', !a);
